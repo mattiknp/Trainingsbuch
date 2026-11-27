@@ -258,6 +258,8 @@ body.nosel,body.nosel *{-webkit-user-select:none!important;user-select:none!impo
 .trow{min-height:66px}
 .trow .name{font-size:19px}
 .trow .sub{white-space:nowrap}
+.memo-ok{color:var(--accent);font-weight:600;display:inline-flex;align-items:center;gap:3px;vertical-align:-2px}
+.memo-no{color:var(--text2)}
 .group.alt{background:var(--surface-hi)}
 .tn-in{width:100%;padding:14px 16px;min-height:52px;line-height:1.45}
 .month-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:6px 0 14px}
@@ -719,12 +721,22 @@ function createStunde(name,area){
   state.settings.lastArea=area; creating=false; newArea=null;
   save(); go("/s/"+g.id);
 }
+/* Audio-Hinweis: hast du nach der Einheit schon ein Sprachmemo gemacht? */
+const memoTag=s=>s.memos.length?h("span",{class:"memo-ok",html:ico("mic",14,2.2)+"Audio"}):h("span",{class:"memo-no"},"Noch kein Audio");
 function todayRow(g,iso){
   const s=sessionsOf(g.id).find(x=>x.date===iso);
   const tot=s?s.items.filter(i=>String(i.text||"").trim()).length:0;
   const info=[g.time&&!parseSlot(g.name).time?g.time+" Uhr":null,g.area==="kondition"?"Kondition":null,s?(tot?"Geplant":"Einheit angelegt"):"Noch keine Einheit"].filter(Boolean).join(" · ");
   return h("button",{class:"row trow",onclick:()=>go(s?"/e/"+s.id:"/s/"+g.id)},
-    h("span",{class:"grow"},h("div",{class:"name"},g.name),h("div",{class:"sub"},info)),
+    h("span",{class:"grow"},h("div",{class:"name"},g.name),h("div",{class:"sub"},info,s?" · ":null,s?memoTag(s):null)),
+    h("span",{class:"ico chev",html:ico("chev",20)}));
+}
+/* Einheit von heute aus einer Stunde ohne festen Wochentag (Vertretung, Nachholstunde …) */
+function todaySessRow(s){
+  const g=grp(s.groupId), t=sessTime(s), ti=String(s.title||"").trim();
+  const info=[t.start!=null?fmtT(t.start)+" bis "+fmtT(t.end)+" Uhr":null,s.kind==="nachhol"?"Nachholstunde":null].filter(Boolean).join(" · ");
+  return h("button",{class:"row trow",onclick:()=>go("/e/"+s.id)},
+    h("span",{class:"grow"},h("div",{class:"name"},g.name+(ti?" · "+ti:"")),h("div",{class:"sub"},info,info?" · ":null,memoTag(s))),
     h("span",{class:"ico chev",html:ico("chev",20)}));
 }
 function homeView(){
@@ -738,9 +750,12 @@ function homeView(){
   const wd=(new Date().getDay()+6)%7, iso=todayISO();
   const today=act.filter(g=>g.weekday===wd).sort((a,b)=>(a.time||"99").localeCompare(b.time||"99")||(a.order||0)-(b.order||0));
   const rest=act.filter(g=>!today.includes(g));
-  if(today.length){
+  const extraToday=state.sessions.filter(x=>x.date===iso&&grp(x.groupId)&&!today.includes(grp(x.groupId)));
+  const todayEntries=[...today.map(g=>({t:toMin(g.time||parseSlot(g.name).time)??9999,el:()=>todayRow(g,iso)})),
+    ...extraToday.map(x=>({t:sessTime(x).start??9999,el:()=>todaySessRow(x)}))].sort((a,b)=>a.t-b.t);
+  if(todayEntries.length){
     page.append(h("div",{class:"h2 today-h"},"Heute · "+fmtMid(iso)));
-    const tg=h("div",{class:"group today"}); today.forEach(g=>tg.append(todayRow(g,iso))); page.append(tg);
+    const tg=h("div",{class:"group today"}); todayEntries.forEach(e=>tg.append(e.el())); page.append(tg);
     page.append(h("div",{class:"h2"},"Weitere Stunden"));
   }
   if(!act.length&&!vert.length) page.append(h("p",{class:"hint"},"Lege deine erste Stunde an – Wochentag und Uhrzeit im Namen werden erkannt, z. B. „Di 17:30 Herren“."));
@@ -813,8 +828,8 @@ function billable(from,to){
   return state.sessions.filter(x=>{ const g=grp(x.groupId); if(!g||g.noBill||x.cancelled||x.date>iso) return false; const b=billDate(x); return b>=from&&b<=to; })
     .sort((a,b)=>billDate(a).localeCompare(billDate(b))||((sessTime(a).start??9999)-(sessTime(b).start??9999)));
 }
-function dayRows(from,to){
-  const ses=billable(from,to), rows=[];
+function dayRows(from,to,skip){
+  const ses=billable(from,to).filter(x=>!skip||!skip.has(x.id)), rows=[];
   for(let d=new Date(from+"T00:00:00"); isoOf(d)<=to; d.setDate(d.getDate()+1)){
     const iso=isoOf(d), list=ses.filter(x=>billDate(x)===iso), t=list.map(sessTime);
     const st=t.map(x=>x.start).filter(x=>x!=null), en=t.map(x=>x.end).filter(x=>x!=null);
@@ -822,6 +837,21 @@ function dayRows(from,to){
       hours:t.reduce((a,x)=>a+x.dur,0)/60,list,missing:t.some(x=>x.src==="fehlt")});
   }
   return rows;
+}
+/* Abrechnung: eigenes Training (Stundenkonto) wird abgezogen, indem die gewählte Stunde (Standard Do 20:00) wegfällt */
+const deductGroup=()=>grp(state.extra.monday.deductGroup)||state.groups.find(g=>!g.archived&&g.weekday===3&&(g.time||parseSlot(g.name).time)==="20:00")||null;
+function deductPlan(ym){
+  const mo=state.extra.monday, ids=new Set(), names={};
+  const want=(mondayActive(ym)&&mo.inBalance)?Math.round(mondayHours(ym)*60):0;
+  if(!want) return {ids,min:0,want,names};
+  const {from,to}=periodOf(ym), ses=billable(from,to), dg=deductGroup();
+  let left=want;
+  const take=x=>{ const d=sessTime(x).dur; if(d>left+1) return; ids.add(x.id); left-=d; const n=grp(x.groupId).name; names[n]=(names[n]||0)+1; };
+  if(dg) ses.filter(x=>x.groupId===dg.id).forEach(x=>{ if(left>0) take(x); });
+  if(left>0) ses.filter(x=>!ids.has(x.id))                       // Rest: späteste Einheiten zuerst
+    .sort((a,b)=>billDate(b).localeCompare(billDate(a))||((sessTime(b).start??0)-(sessTime(a).start??0)))
+    .forEach(x=>{ if(left>0) take(x); });
+  return {ids,min:want-left,want,names};
 }
 const periodName=ym=>new Date(ym+"-01T00:00:00").toLocaleDateString("de-DE",{month:"long",year:"numeric"});
 const dShort=iso=>iso.slice(8,10)+"."+iso.slice(5,7)+"."+iso.slice(2,4);
@@ -839,7 +869,12 @@ function monatView(ym){
   const total=rows.reduce((a,r)=>a+r.hours,0), ses=billable(from,to);
   page.append(h("div",{class:"stat"},h("span",{class:"stat-n"},fmtH(total)),h("span",{class:"stat-l"},total===1?"Stunde":"Stunden"),
     h("span",{class:"stat-s"},ses.length+(ses.length===1?" Einheit":" Einheiten")+" an "+worked.length+(worked.length===1?" Tag":" Tagen"))));
-  page.append(h("button",{class:"btn primary",style:"margin:16px 0 4px",onclick:()=>exportStundenliste(ym)},h("span",{class:"ico",html:ico("dl",20,2)}),"Stundenliste als PDF"));
+  const plan=deductPlan(ym), billed=total-plan.min/60;
+  page.append(h("button",{class:"btn primary",style:"margin:16px 0 8px",onclick:()=>exportStundenliste(ym,"bill")},h("span",{class:"ico",html:ico("dl",20,2)}),"Abrechnung als PDF · "+fmtH(billed)+" Std."));
+  page.append(h("button",{class:"btn line",onclick:()=>exportStundenliste(ym,"check")},h("span",{class:"ico",html:ico("dl",20,2)}),"Kontrollliste als PDF · "+fmtH(total)+" Std."));
+  if(plan.want) page.append(h("p",{class:plan.min<plan.want?"warn":"hint",style:"margin-top:10px"},
+    "In der Abrechnung fehlen "+Object.entries(plan.names).map(([n,c])=>c+"× "+n).join(", ")+" (eigenes Training, "+fmtH(plan.min/60)+" Std.)."+
+    (plan.min<plan.want?" Es fehlen noch "+fmtH((plan.want-plan.min)/60)+" Std. zum Abziehen.":"")+" Die Kontrollliste zeigt alle Stunden mit Wasserzeichen."));
   kontoBlock(page,ym,total);
   if(!worked.length){ page.append(h("p",{class:"hint",style:"margin-top:14px"},"In diesem Zeitraum gibt es noch keine Einheit.")); return root; }
   const miss=ses.filter(x=>sessTime(x).src==="fehlt");
@@ -942,12 +977,14 @@ function kontoBlock(page,ym,total){
   }
   function mondaySheet(){
     openSheet(`<div class="sheet-title">Eigenes Training</div>
-      <div class="sheet-note">Zählt automatisch jeden Montag im Zeitraum (bis heute) und zieht die Stunden im Stundenkonto ab – ab der ${esc(periodName(mo.from||"2026-11").split(" ")[0])}-Abrechnung. Ausgefallene oder zusätzliche Termine mit − / + korrigieren. Die PDF-Stundenliste bleibt unverändert.</div>
+      <div class="sheet-note">Zählt automatisch jeden Montag im Zeitraum (bis heute) und zieht die Stunden im Stundenkonto ab – ab der ${esc(periodName(mo.from||"2026-11").split(" ")[0])}-Abrechnung. Ausgefallene oder zusätzliche Termine mit − / + korrigieren. In der Abrechnungs-PDF fällt dafür die unten gewählte Stunde weg, die Kontrollliste zeigt alle Stunden.</div>
+      <span class="flabel">In der Abrechnung weglassen</span><div class="chips" id="moGrp">${state.groups.filter(g=>!g.archived&&!/vertretung/i.test(g.name)&&!g.noBill).sort(bySlot).map(g=>`<button class="chip${deductGroup()&&deductGroup().id===g.id?" on":""}" data-g="${g.id}">${esc(g.name)}</button>`).join("")}</div>
       <span class="flabel">Dauer pro Training</span><div class="chips" id="moDur">${[[60,"1 Std"],[90,"1,5 Std"],[120,"2 Std"],[150,"2,5 Std"],[180,"3 Std"]].map(([v,l])=>`<button class="chip${(mo.durMin||60)===v?" on":""}" data-v="${v}">${l}</button>`).join("")}</div>
       <label class="switchrow" style="margin-top:16px"><span>Im Stundenkonto abziehen</span><input type="checkbox" id="moBal" ${mo.inBalance?"checked":""}></label>
       <div class="group" style="margin-top:22px"><button class="row danger" id="moOff"><span class="grow"><div class="name">Nicht mehr mitzählen</div></span></button></div>`,()=>render());
     $$("#moDur .chip",sheetPanel).forEach(b=>b.addEventListener("click",()=>{ mo.durMin=+b.dataset.v; $$("#moDur .chip",sheetPanel).forEach(x=>x.classList.toggle("on",x===b)); touchX(); }));
     $("#moBal",sheetPanel).addEventListener("change",e=>{ mo.inBalance=e.target.checked; touchX(); });
+    $$("#moGrp .chip",sheetPanel).forEach(b=>b.addEventListener("click",()=>{ mo.deductGroup=b.dataset.g; $$("#moGrp .chip",sheetPanel).forEach(x=>x.classList.toggle("on",x===b)); touchX(); }));
     $("#moOff",sheetPanel).addEventListener("click",()=>{ mo.on=false; touchX(); closeSheet(); });
   }
   draw();
@@ -967,11 +1004,11 @@ function billingSheet(after){
     closeSheet(); if(after) after(); else toast("Gespeichert");
   });
 }
-function exportStundenliste(ym){
-  if(!BILL.name()){ billingSheet(()=>exportStundenliste(ym)); return; }
-  const {from,to}=periodOf(ym), rows=dayRows(from,to);
-  const name="Stundenliste "+periodName(ym)+".pdf";
-  const blob=stundenlistePDF(rows,rows.reduce((a,r)=>a+r.hours,0),BILL.name(),BILL.iban());
+function exportStundenliste(ym,kind){
+  if(!BILL.name()){ billingSheet(()=>exportStundenliste(ym,kind)); return; }
+  const check=kind==="check", {from,to}=periodOf(ym), rows=dayRows(from,to,check?null:deductPlan(ym).ids);
+  const name="Stundenliste "+periodName(ym)+(check?" (Kontrolle)":"")+".pdf";
+  const blob=stundenlistePDF(rows,rows.reduce((a,r)=>a+r.hours,0),BILL.name(),BILL.iban(),{watermark:check});
   const file=new File([blob],name,{type:"application/pdf"});
   if(matchMedia("(pointer:coarse)").matches&&navigator.canShare&&navigator.canShare({files:[file]})){
     navigator.share({files:[file],title:name}).catch(e=>{ if(e&&e.name!=="AbortError") downloadBlob(blob,name); });
@@ -983,7 +1020,7 @@ const HELV=(()=>{ const r={}, b={};
   put(b,"A722B722C722D722E667F611G778H722I278J556K722L611M833N722O778P667Q778R722S667T611U722V667W944X667Y667Z611 278");
   for(const c of "0123456789"){ r[c]=556; b[c]=556; }
   return {r,b}; })();
-function stundenlistePDF(rows,total,name,iban){
+function stundenlistePDF(rows,total,name,iban,opt){
   const ops=[];
   const tw=(t,size,bold)=>[...t].reduce((a,c)=>a+((bold?HELV.b:HELV.r)[c]||556),0)*size/1000;
   const enc=t=>[...String(t)].map(c=>{ const k=c.charCodeAt(0); if(c==="–"||c==="—") return "-"; if(k>255) return "?"; return (c==="("||c===")"||c==="\\")?"\\"+c:c; }).join("");
@@ -991,6 +1028,11 @@ function stundenlistePDF(rows,total,name,iban){
   const ctr=(t,x0,x1,y,size,bold)=>txt(t,(x0+x1)/2-tw(t,size,bold)/2,y,size,bold);
   const ln=(x0,y0,x1,y1,w)=>ops.push(`${w} w ${x0.toFixed(2)} ${y0.toFixed(2)} m ${x1.toFixed(2)} ${y1.toFixed(2)} l S`);
   const X=[80,155,225,295,365,425], XS=480, RH=12.6, FS=9;
+  if(opt&&opt.watermark){                            // Wasserzeichen hinter der Tabelle: nur Kontrolle, keine Abrechnung
+    const c=Math.SQRT1_2, wm=(t,size,cx,cy)=>{ const w=tw(t,size,true); ops.push(`0.84 g BT /F2 ${size} Tf ${c.toFixed(4)} ${c.toFixed(4)} ${(-c).toFixed(4)} ${c.toFixed(4)} ${(cx-c*w/2).toFixed(2)} ${(cy-c*w/2).toFixed(2)} Tm (${enc(t)}) Tj ET`); };
+    wm("KONTROLLLISTE",64,280-30,560+30); wm("KEINE ABRECHNUNG",40,280+34,560-34);
+    ops.push("0.45 g"); txt("Kontrollliste: alle geleisteten Stunden. Keine Abrechnung.",X[0],842-66,8.5); ops.push("0 g");
+  }
   let y=842-80;                                     // Oberkante der Tabelle
   const top=y, n=rows.length+1;                      // Kopf + Tage
   ctr("DATUM",X[0],X[1],y-RH+3.4,FS,true); ctr("TAG",X[1],X[2],y-RH+3.4,FS,true); ctr("ANFANG",X[2],X[3],y-RH+3.4,FS,true);
@@ -1098,6 +1140,7 @@ function stundeView(g){
       gr.append(h("button",{class:"row",onclick:()=>go("/e/"+s.id)},
         h("span",{class:"grow"},h("div",{class:"name"},fmtMid(s.date)),h("div",{class:"sub"},prev)),
         s.kind==="nachhol"?h("span",{class:"pill hot"},"Nachhol"):null,
+        s.memos.length?h("span",{class:"ico memo-ok","aria-label":"Audio vorhanden",html:ico("mic",17,2)}):null,
         h("span",{class:"ico chev",html:ico("chev",20)})));
     });
     page.append(gr);
@@ -1655,9 +1698,26 @@ function memoEl(s,m){
   paintT();
   return el;
 }
+function plusDays(iso,n){ const d=new Date(iso+"T00:00:00"); d.setDate(d.getDate()+n); return isoOf(d); }
+function copyToNextWeek(s){
+  const target=plusDays(s.date,7);
+  const items=s.items.filter(i=>String(i.text||"").trim()).map(i=>{ const c=JSON.parse(JSON.stringify(i)); c.id=uid(); c.done=false; return c; });
+  if(!items.length){ toast("Diese Einheit hat noch keine Punkte"); return; }
+  let t=state.sessions.find(x=>x.groupId===s.groupId&&x.date===target&&x.id!==s.id);
+  if(t){
+    if(t.items.some(i=>String(i.text||"").trim())&&!confirm("Am "+fmtMid(target)+" gibt es schon eine Einheit mit Punkten. Den Plan unten anhängen?")) return;
+    t.items.push(...items); if(!t.title&&s.title) t.title=s.title; touch(t);
+  } else {
+    t={id:uid(),area:s.area,groupId:s.groupId,date:target,title:s.title||"",status:"planned",place:"",durationMin:"",participants:"",tags:[],attend:{},items,note:"",reflection:"",memos:[],createdAt:Date.now(),updatedAt:Date.now()};
+    if(s.start&&s.end&&s.kind!=="nachhol"){ t.start=s.start; t.end=s.end; }
+    state.sessions.push(t);
+  }
+  save(); sheetOnClose=null; closeSheet(); go("/e/"+t.id); toast(items.length+" Punkte für "+fmtMid(target)+" übernommen");
+}
 function einheitSheet(s){
   const g=grp(s.groupId);
   menuSheet(fmtMid(s.date),[
+    {label:"In nächste Woche übernehmen",sub:"Gleicher Plan am "+fmtMid(plusDays(s.date,7))+", z. B. wenn keiner da war",fn:()=>copyToNextWeek(s)},
     s.area!=="kondition"?{label:"Aus Sammlung einfügen",sub:"Übungen oder ganze Bausteine",fn:()=>libPick(s)}:null,
     {label:s.kind==="nachhol"?"Nachholstunde entfernen":"Als Nachholstunde markieren",sub:s.kind==="nachhol"?"Wieder als normale Einheit zählen":"Wird am eigentlichen Termin abgerechnet",fn:()=>{
       if(s.kind==="nachhol"){ s.kind=undefined; delete s.forDate; } else { s.kind="nachhol"; const f=prevOcc(g,s.date); if(f) s.forDate=f; }
