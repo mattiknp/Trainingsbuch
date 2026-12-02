@@ -1072,26 +1072,26 @@ function stundenlistePDF(rows,total,name,iban,opt){
     col("gray"); txt("Alle geleisteten Stunden.",X[0],842-63,8);
     let lx=X[0]+tw("Alle geleisteten Stunden.",8)+6;
     if(ck.showMon){ col("red"); txt("Rot: eigenes Training (montags).",lx,842-63,8); lx+=tw("Rot: eigenes Training (montags).",8)+6; }
-    col("blue"); txt("Blau: Vertretungsstunden, in der Abrechnung gestrichen.",lx,842-63,8); col();
+    col("blue"); txt("Blau in Klammern: davon Vertretung, in der Abrechnung gestrichen.",lx,842-63,8); col();
     y=842-74;
   }
   const top=y, n=disp.length+1;                      // Kopf + Zeilen
   ctr("DATUM",X[0],X[1],y-RH+3.4,FS,true); ctr("TAG",X[1],X[2],y-RH+3.4,FS,true); ctr("ANFANG",X[2],X[3],y-RH+3.4,FS,true);
   ctr("ENDE",X[3],X[4],y-RH+3.4,FS,true); ctr("STUNDEN",X[4],X[5],y-RH+3.4,FS,true);
-  if(ck){ col("blue"); ctr("GESTRICHEN",X[5],X[6],y-RH+3.4,FS,true); col(); }
+  if(ck){ col("blue"); ctr("DAVON GESTR.",X[5],X[6],y-RH+3.4,8,true); col(); }
   y-=RH;
-  let sum=0, struckSum=0;
+  let sum=0;
   disp.forEach(r=>{
     const by=y-RH+3.4;
     if(r.own){
       col("red");
       ctr(r.iso?dShort(r.iso):"zusätzl.",X[0],X[1],by,FS); ctr(r.wd||"",X[1],X[2],by,FS); ctr("Eigenes",X[2],X[3],by,FS); ctr("Training",X[3],X[4],by,FS);
-      ctr("-"+fmtH(ck.monH),X[4],X[5],by,FS); col(); sum-=ck.monH;
+      ctr("("+fmtH(ck.monH)+")",X[4],X[5],by,FS); col();
     } else {
       const t0=r.start!=null?fmtT(r.start):(r.hours?"":"0:00"), t1=r.end!=null?fmtT(r.end):(r.hours?"":"0:00");
       ctr(dShort(r.iso),X[0],X[1],by,FS); ctr(r.wd,X[1],X[2],by,FS); ctr(t0,X[2],X[3],by,FS);
       ctr(t1,X[3],X[4],by,FS); ctr(fmtH(r.hours),X[4],X[5],by,FS); sum+=r.hours;
-      if(ck&&r.struck){ col("blue"); ctr(fmtH(r.struck),X[5],X[6],by,FS,true); col(); struckSum+=r.struck; }
+      if(ck&&r.struck){ col("blue"); ctr("("+fmtH(r.struck)+")",X[5],X[6],by,FS); col(); }
     }
     y-=RH;
   });
@@ -1103,8 +1103,7 @@ function stundenlistePDF(rows,total,name,iban,opt){
   ctr(name,X[0],X[3],fy+3.4,FS); ctr("Summe",X[3],X[4],fy+3.4,FS); ctr(fmtH(shown),X[4],X[5],fy+3.2,10.5,!!ck);
   ln(X[0],bot,X[0],fy,.5); ln(X[3],bot,X[3],fy,.5); ln(X[4],bot,X[4],fy,1); ln(X[5],bot,X[5],fy,1);
   ln(X[3],fy,X[5],fy,.5); ln(X[4],fy,X[5],fy,1);
-  if(ck){ col("blue"); ctr(fmtH(struckSum),X[5],X[6],fy+3.2,10.5,true); col(); ln(X[6],bot,X[6],fy,1); ln(X[5],fy,X[6],fy,1); }
-  else { txt("Stunden",X[5]+4,fy+3.4,FS); ln(XS,bot,XS,fy,1); ln(X[5],bot,XS,bot,.5); ln(X[5],fy,XS,fy,1); }
+  if(!ck){ txt("Stunden",X[5]+4,fy+3.4,FS); ln(XS,bot,XS,fy,1); ln(X[5],bot,XS,bot,.5); ln(X[5],fy,XS,fy,1); }
   /* IBAN-Zeile */
   const iy=fy-RH;
   if(iban) txt("IBAN: "+iban,X[0]+2,iy+3.4,FS);
@@ -1114,13 +1113,13 @@ function stundenlistePDF(rows,total,name,iban,opt){
     const R=X[5]; let yy=iy-30;
     const line=(label,val,c,bold)=>{ col(c); txt(label,X[0],yy,FS+.5,bold); rtx(val,R,yy,FS+.5,bold); col(); yy-=15; };
     const overCap=Math.max(0,(ck.total-ck.own)-ck.billed);
-    line("Geleistete Stunden",fmtH(ck.total));
+    line("Summe Stunden (Liste)",fmtH(ck.total));
     if(ck.showMon) line("Eigenes Training (montags)","-"+fmtH(ck.own),"red");
     line("Zwischensumme",fmtH(ck.total-ck.own),null,true);
     if(overCap>0.001) line("Über der Grenze von "+fmtH(ck.cap)+" Std.","-"+fmtH(overCap),"gray");
     ln(X[0],yy+10,R,yy+10,.8);
     line("Abgerechnet",fmtH(ck.billed)+" Std.","green",true);
-    if(ck.struckH){ col("blue"); txt("Dafür in der Abrechnung gestrichen: "+fmtH(ck.struckH)+" Vertretungsstunden (blau markiert).",X[0],yy,8); col(); yy-=20; }
+    if(ck.struckH){ col("blue"); txt("Umsetzung in der Abrechnung: "+fmtH(ck.struckH)+" Vertretungsstunden weggelassen (in der Liste blau in Klammern, schon in der Summe enthalten).",X[0],yy,8); col(); yy-=20; }
     /* Balken: geleistete Stunden = abgerechnet + eigenes Training + über der Grenze */
     const W=R-X[0], unit=ck.total?W/ck.total:0, BH=14, by=yy-BH+4;
     const segs=[[ck.billed,"green","Abgerechnet"],[ck.showMon?ck.own:0,"red","Eigenes Training"],[overCap,"gray","Über der Grenze"]].filter(sg=>sg[0]>0.001);
