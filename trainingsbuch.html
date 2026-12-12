@@ -27,17 +27,17 @@
   --court:#356b45; --courtline:#eaf2ec;
   --panel:var(--surface); --panel2:var(--fill); --line2:var(--line); --faint:var(--text2); --dim:var(--text2);
   --r:14px; color-scheme:light;
-  --pfBg:90%; --pfFg:30%; --pfDot:46%; --pfSat:48%;
+  --pfBg:90%; --pfFg:30%; --pfDot:46%; --pfSat:48%; --blue:#2463c9;
 }
 @media (prefers-color-scheme:dark){
   :root:not([data-theme=light]){
     --bg:#0d1012; --surface:#171b1f; --surface-hi:#242b31; --text:#eceff1; --text2:#98a2ab; --line:#272d33; --fill:#21272c;
     --accent:#3dbb70; --accent-fg:#04200f; --danger:#ef6a62; color-scheme:dark;
-    --pfBg:22%; --pfFg:78%; --pfDot:60%; --pfSat:34%;
+    --pfBg:22%; --pfFg:78%; --pfDot:60%; --pfSat:34%; --blue:#6ea3ff;
   }
 }
 :root[data-theme=dark]{
-  --surface-hi:#242b31; --pfBg:22%; --pfFg:78%; --pfDot:60%; --pfSat:34%;
+  --surface-hi:#242b31; --pfBg:22%; --pfFg:78%; --pfDot:60%; --pfSat:34%; --blue:#6ea3ff;
   --bg:#0d1012; --surface:#171b1f; --text:#eceff1; --text2:#98a2ab; --line:#272d33; --fill:#21272c;
   --accent:#3dbb70; --accent-fg:#04200f; --danger:#ef6a62; color-scheme:dark;
 }
@@ -262,6 +262,9 @@ body.nosel,body.nosel *{-webkit-user-select:none!important;user-select:none!impo
 .trow .sub{white-space:nowrap}
 .memo-ok{color:var(--accent);font-weight:600;display:inline-flex;align-items:center;gap:3px;vertical-align:-2px}
 .memo-no{color:var(--text2)}
+.group.audio-due{background:color-mix(in srgb,var(--blue) 13%,var(--surface))}
+.audio-h{color:var(--blue)}
+.memo-due{color:var(--blue);font-weight:600}
 .group.alt{background:var(--surface-hi)}
 .pf-body{min-height:220px}
 /* Steckbriefe: Karten statt Liste */
@@ -698,8 +701,10 @@ function noteEl(p){
   return el;
 }
 const isProfile=p=>p.kind==="profile";
+/* Notizen ohne Steckbriefe; ein leerer alter „Teilnehmer“-Zettel wird nicht mehr gezeigt (die Steckbriefe sind jetzt die Teilnehmer) */
+const notePins=gid=>state.pins.filter(p=>(p.groupId||null)===gid&&!isProfile(p)&&!((p.title||"").trim().toLowerCase()==="teilnehmer"&&!(p.body||"").trim()));
 function notesBlock(page,gid,area,skipId){
-  const pins=state.pins.filter(p=>(p.groupId||null)===gid&&p.id!==skipId&&!isProfile(p));
+  const pins=notePins(gid).filter(p=>p.id!==skipId);
   const box=h("div",{class:"group"});
   pins.forEach(p=>box.append(noteEl(p)));
   box.append(h("button",{class:"row accent",onclick:()=>{
@@ -755,18 +760,32 @@ function createStunde(name,area){
   const g={id:uid(),name,area,order:Math.max(-1,...state.groups.map(x=>x.order??0))+1,updatedAt:now,roster:[],slotParsed:true};
   if(slot.weekday!=null){ g.weekday=slot.weekday; if(slot.time) g.time=slot.time; }
   state.groups.push(g);
-  state.pins.push({id:"tn-"+g.id,area,groupId:g.id,title:"Teilnehmer",body:"",updatedAt:now},{id:uid(),area,groupId:g.id,title:"Ideen",body:"",updatedAt:now});
+  state.pins.push({id:uid(),area,groupId:g.id,title:"Ideen",body:"",updatedAt:now});
   state.settings.lastArea=area; creating=false; newArea=null;
   save(); go("/s/"+g.id);
 }
 /* Audio-Hinweis: hast du nach der Einheit schon ein Sprachmemo gemacht? */
-const memoTag=s=>s.memos.length?h("span",{class:"memo-ok",html:ico("mic",14,2.2)+"Audio"}):h("span",{class:"memo-no"},"Noch kein Audio");
+/* Audio kommt immer erst nach dem Training: am Tag selbst nur „Audio“, wenn schon eins da ist; fehlt es danach, steht die Einheit im blauen Block */
+const memoTag=s=>s.memos.length?h("span",{class:"memo-ok",html:ico("mic",14,2.2)+"Audio"}):null;
+const AUDIO_DAYS=6;
+function audioDue(){
+  const iso=todayISO(), from=plusDays(iso,-AUDIO_DAYS);
+  return state.sessions.filter(x=>x.date<iso&&x.date>=from&&!x.memos.length&&!x.cancelled&&grp(x.groupId)&&!grp(x.groupId).archived)
+    .sort((a,b)=>(b.date||"").localeCompare(a.date||"")||((sessTime(a).start??9999)-(sessTime(b).start??9999)));
+}
+function audioDueRow(s){
+  const g=grp(s.groupId), ti=String(s.title||"").trim(), vert=/vertretung/i.test(g.name);
+  const d=s.date===plusDays(todayISO(),-1)?"Gestern":fmtMid(s.date);
+  return h("button",{class:"row trow",onclick:()=>go("/e/"+s.id)},
+    h("span",{class:"grow"},h("div",{class:"name"},g.name+(vert&&ti?" · "+ti:"")),h("div",{class:"sub"},d+" · ",h("span",{class:"memo-due"},"Noch kein Audio"))),
+    h("span",{class:"ico memo-due",html:ico("mic",20,2)}));
+}
 function todayRow(g,iso){
   const s=sessionsOf(g.id).find(x=>x.date===iso);
   const tot=s?s.items.filter(i=>String(i.text||"").trim()).length:0;
   const info=[g.time&&!parseSlot(g.name).time?g.time+" Uhr":null,g.area==="kondition"?"Kondition":null,s?(tot?"Geplant":"Einheit angelegt"):"Noch keine Einheit"].filter(Boolean).join(" · ");
   return h("button",{class:"row trow",onclick:()=>go(s?"/e/"+s.id:"/s/"+g.id)},
-    h("span",{class:"grow"},h("div",{class:"name"},g.name),h("div",{class:"sub"},info,s?" · ":null,s?memoTag(s):null)),
+    h("span",{class:"grow"},h("div",{class:"name"},g.name),h("div",{class:"sub"},info,s&&s.memos.length?[" · ",memoTag(s)]:null)),
     h("span",{class:"ico chev",html:ico("chev",20)}));
 }
 /* Einheit von heute aus einer Stunde ohne festen Wochentag (Vertretung, Nachholstunde …) */
@@ -774,7 +793,7 @@ function todaySessRow(s){
   const g=grp(s.groupId), t=sessTime(s), ti=String(s.title||"").trim();
   const info=[t.start!=null?fmtT(t.start)+" bis "+fmtT(t.end)+" Uhr":null,s.kind==="nachhol"?"Nachholstunde":null].filter(Boolean).join(" · ");
   return h("button",{class:"row trow",onclick:()=>go("/e/"+s.id)},
-    h("span",{class:"grow"},h("div",{class:"name"},g.name+(ti?" · "+ti:"")),h("div",{class:"sub"},info,info?" · ":null,memoTag(s))),
+    h("span",{class:"grow"},h("div",{class:"name"},g.name+(ti?" · "+ti:"")),h("div",{class:"sub"},info,s.memos.length?[info?" · ":"",memoTag(s)]:null)),
     h("span",{class:"ico chev",html:ico("chev",20)}));
 }
 function homeView(){
@@ -794,8 +813,13 @@ function homeView(){
   if(todayEntries.length){
     page.append(h("div",{class:"h2 today-h"},"Heute · "+fmtMid(iso)));
     const tg=h("div",{class:"group today"}); todayEntries.forEach(e=>tg.append(e.el())); page.append(tg);
-    page.append(h("div",{class:"h2"},"Weitere Stunden"));
   }
+  const due=audioDue();
+  if(due.length){
+    page.append(h("div",{class:"h2 audio-h"},"Audio fehlt"));
+    const ag=h("div",{class:"group audio-due"}); due.forEach(x=>ag.append(audioDueRow(x))); page.append(ag);
+  }
+  if(todayEntries.length||due.length) page.append(h("div",{class:"h2"},"Weitere Stunden"));
   if(!act.length&&!vert.length) page.append(h("p",{class:"hint"},"Lege deine erste Stunde an – Wochentag und Uhrzeit im Namen werden erkannt, z. B. „Di 17:30 Herren“."));
   const gr=h("div",{class:"group"}); page.append(gr);
   rest.forEach(g=>gr.append(stundeRow(g)));
@@ -1324,23 +1348,19 @@ function stundeView(g){
 
   const ib=ideasBlock(page,g);
 
-  const tn=teilnehmerPin(g), tnEl=teilnehmerEl(tn);
   page.append(h("div",{class:"h2"},"Teilnehmer"));
-  page.append(h("div",{class:"group"},tnEl));
-
-  const iso=nextPlanDate(g);
-  page.append(h("button",{class:"btn primary",style:"margin-top:18px",onclick:()=>createEinheit(g)},h("span",{class:"ico",html:ico("plus",20,2.2)}),"Neue Einheit · "+fmtMid(iso)));
-
-  page.append(h("div",{class:"h2"},"Steckbriefe"));
   const pb=h("div",{class:"pf-grid"}); page.append(pb);
   profilesOf(g.id).forEach(pr=>pb.append(profileCard(pr)));
   pb.append(h("button",{class:"pf-card pf-new",onclick:()=>{
     const pr={id:uid(),kind:"profile",area:g.area||"tennis",groupId:g.id,title:"",focus:"",body:"",updatedAt:Date.now()};
     state.pins.push(pr); save(); profileFocus=true; pfEditId=pr.id; go("/p/"+pr.id);
-  }},h("span",{class:"ico",html:ico("plus",22,2)}),"Steckbrief"));
+  }},h("span",{class:"ico",html:ico("plus",22,2)}),"Teilnehmer"));
+
+  const iso=nextPlanDate(g);
+  page.append(h("button",{class:"btn primary",style:"margin-top:18px",onclick:()=>createEinheit(g)},h("span",{class:"ico",html:ico("plus",20,2.2)}),"Neue Einheit · "+fmtMid(iso)));
 
   page.append(h("div",{class:"h2"},"Notizen"));
-  const nb=notesBlock(page,g.id,g.area,tn.id);
+  const nb=notesBlock(page,g.id,g.area);
 
   const ses=sessionsOf(g.id);
   page.append(h("div",{class:"h2"},"Einheiten"));
@@ -1359,8 +1379,8 @@ function stundeView(g){
     page.append(gr);
   }
   root.__after=()=>{
-    ib.__fit(); tnEl.__fit(); $$(".note",nb).forEach(n=>n.__fit&&n.__fit());
-    if(notesFocus){ const idx=state.pins.filter(p=>(p.groupId||null)===g.id&&p.id!==tn.id).findIndex(p=>p.id===notesFocus); const n=$$(".note",nb)[idx]; if(n) $("input",n).focus(); notesFocus=null; }
+    ib.__fit(); $$(".note",nb).forEach(n=>n.__fit&&n.__fit());
+    if(notesFocus){ const idx=notePins(g.id).findIndex(p=>p.id===notesFocus); const n=$$(".note",nb)[idx]; if(n) $("input",n).focus(); notesFocus=null; }
   };
   return root;
 }
@@ -2139,8 +2159,61 @@ async function analyzeMemo(s,m){
     g.ideas=[...fresh,...g.ideas];
     delete m.summary; m.ideaCount=fresh.length; m.mAnaAt=Date.now();
     touch(g); touch(s); save();
+    try{ const n=await profilesFromMemo(s,m,g); m.pfCount=n; if(n) toast(n+(n===1?" Punkt":" Punkte")+" in Steckbriefen ergänzt"); save(); }
+    catch(e){ console.warn("Steckbriefe",e); }
     return fresh.length;
   } finally { anaBusy.delete(m.id); }
+}
+/* Steckbriefe aus Sprachmemos ergänzen: nur was er zu namentlich genannten Spielerinnen/Spielern sagt */
+const PF_SYS=`Du bist die Assistenz eines Tennistrainers. Aus dem Transkript eines Sprachmemos ziehst du heraus, was er zu EINZELNEN, namentlich genannten Spielerinnen oder Spielern sagt, für deren Steckbrief.
+Regeln:
+- Nur Aussagen zu einer namentlich genannten Person: Technik, Taktik, Stärken, Schwächen, Ziele, Hinweise (z. B. Beschwerden). Nichts erfinden, keine allgemeinen Tipps, nichts über die Gruppe allgemein.
+- Jeder Punkt ist ein kurzer sachlicher Satz, höchstens 14 Wörter, Deutsch.
+- "bereich" ist genau einer von: Vorhand, Rückhand, Volley, Aufschlag, Beinarbeit, Stärke, Hinweis, Allgemein.
+- "schwerpunkt" nur füllen, wenn er ausdrücklich sagt, worauf es bei der Person hauptsächlich ankommt (ein Satz), sonst leerer Text.
+- Ist eine Person aus der Liste der bekannten Spieler gemeint, schreib den Namen genau wie dort.
+- Nichts wiederholen, was im vorhandenen Steckbrief schon steht.
+- Das Transkript stammt aus Spracherkennung: offensichtliche Erkennungsfehler sinngemäß korrigieren (Tennisbegriffe, Namen).
+- Nennt er niemanden namentlich, gib eine leere Liste zurück.
+Antworte ausschließlich als JSON-Objekt: {"spieler":[{"name":"…","schwerpunkt":"","punkte":[{"bereich":"Vorhand","text":"…"}]}]}`;
+function findProfile(gid,name){
+  const n=normT(name), first=n.split(" ")[0];
+  if(!n) return null;
+  return profilesOf(gid).find(p=>String(p.title||"").split(/,|&|\bund\b/).map(normT).filter(Boolean).some(x=>x===n||x.split(" ")[0]===first))||null;
+}
+function addToProfile(pr,bereich,text){
+  const sent=String(text).trim().replace(/[.\s]+$/,"")+".";
+  if(!sent.replace(/\./,"").trim()) return false;
+  if(parseProfile(pr.body).some(sc=>sc.items.some(e=>sameTopic(e,text)))) return false;   // steht schon drin
+  const lines=String(pr.body||"").split(/\r?\n/).filter(l=>l.trim());
+  const cat=bereich&&!/^allgemein$/i.test(bereich)?bereich:null;
+  const idx=cat?lines.findIndex(l=>{ const mm=/^([^:]{2,34}):/.exec(l.trim()); return mm&&normT(mm[1])===normT(cat); }):-1;
+  if(idx>=0) lines[idx]=lines[idx].replace(/\s*$/,"")+" "+sent;
+  else lines.push(cat?cat+": "+sent:sent);
+  pr.body=lines.join("\n"); return true;
+}
+async function profilesFromMemo(s,m,g){
+  const profs=profilesOf(g.id);
+  const known=profs.map(p=>"- "+(p.title||"?")+(p.focus?" | Schwerpunkt: "+p.focus:"")+(p.body?" | "+p.body.replace(/\s*\n\s*/g," / "):"")).join("\n");
+  const usr="Stunde: "+g.name+"\nEinheit: "+fmtLong(s.date)+"\n"+(known?"Bekannte Spieler mit vorhandenem Steckbrief:\n"+known+"\n":"Noch keine Steckbriefe.\n")+
+    "\nTranskript:\n\"\"\"\n"+m.transcript.trim()+"\n\"\"\"";
+  const j=await llmJSON(PF_SYS,usr);
+  const list=Array.isArray(j.spieler)?j.spieler:[];
+  let added=0;
+  list.forEach(sp=>{
+    const name=String(sp&&sp.name||"").trim(); if(!name) return;
+    const pts=(Array.isArray(sp.punkte)?sp.punkte:[]).filter(x=>x&&String(x.text||"").trim()).slice(0,10);
+    const focus=String(sp.schwerpunkt||"").trim();
+    if(!pts.length&&!focus) return;
+    let pr=findProfile(g.id,name);
+    if(!pr){ pr={id:uid(),kind:"profile",area:g.area||"tennis",groupId:g.id,title:name,focus:"",body:"",updatedAt:Date.now()}; state.pins.push(pr); }
+    let ch=false;
+    if(focus&&!(pr.focus||"").trim()){ pr.focus=focus; ch=true; added++; }
+    pts.forEach(x=>{ if(addToProfile(pr,String(x.bereich||""),String(x.text))){ ch=true; added++; } });
+    if(ch) touch(pr);
+  });
+  if(added) save();
+  return added;
 }
 /* Alles, was in einer Stunde noch nicht ausgewertet ist: erst transkribieren (falls nötig), dann auswerten */
 const pendingMemos=g=>sessionsOf(g.id).flatMap(s=>s.memos.filter(m=>!m.mAnaAt).map(m=>({s,m})));
