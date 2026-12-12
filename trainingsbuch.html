@@ -770,7 +770,7 @@ const memoTag=s=>s.memos.length?h("span",{class:"memo-ok",html:ico("mic",14,2.2)
 const AUDIO_DAYS=6;
 function audioDue(){
   const iso=todayISO(), from=plusDays(iso,-AUDIO_DAYS);
-  return state.sessions.filter(x=>x.date<iso&&x.date>=from&&!x.memos.length&&!x.cancelled&&grp(x.groupId)&&!grp(x.groupId).archived)
+  return state.sessions.filter(x=>x.date<iso&&x.date>=from&&!x.memos.length&&!x.cancelled&&grp(x.groupId)&&!grp(x.groupId).archived&&!isVertretung(x))   // Vertretungen bekommen kein Audio
     .sort((a,b)=>(b.date||"").localeCompare(a.date||"")||((sessTime(a).start??9999)-(sessTime(b).start??9999)));
 }
 function audioDueRow(s){
