@@ -261,6 +261,7 @@ body.nosel,body.nosel *{-webkit-user-select:none!important;user-select:none!impo
 .memo-ok{color:var(--accent);font-weight:600;display:inline-flex;align-items:center;gap:3px;vertical-align:-2px}
 .memo-no{color:var(--text2)}
 .group.alt{background:var(--surface-hi)}
+.pf-body{min-height:180px}
 .tn-in{width:100%;padding:14px 16px;min-height:52px;line-height:1.45}
 .month-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:6px 0 14px}
 .month-head .title{text-transform:capitalize}
@@ -587,10 +588,12 @@ addEventListener("hashchange",()=>{
 function render(){
   kbHandler=null; hideBar(true);
   const p=path(), parts=p.split("/").filter(Boolean);
+  dropEmptyProfile(p);
   let node, canon="/";
   if(parts[0]==="s"&&grp(parts[1])){ node=stundeView(grp(parts[1])); canon=p; }
   else if(parts[0]==="e"&&sess(parts[1])){ node=einheitView(sess(parts[1])); canon=p; }
   else if(parts[0]==="m"&&/^\d{4}-\d{2}$/.test(parts[1]||"")){ node=monatView(parts[1]); canon=p; }
+  else if(parts[0]==="p"&&profileById(parts[1])){ node=steckbriefView(profileById(parts[1])); canon=p; }
   else node=homeView();
   const same=(lastPath===canon);
   const y=same?scrollY:(scrollMemo[canon]||0);
@@ -660,8 +663,9 @@ function noteEl(p){
   el.__fit=()=>autosize(ta);
   return el;
 }
+const isProfile=p=>p.kind==="profile";
 function notesBlock(page,gid,area,skipId){
-  const pins=state.pins.filter(p=>(p.groupId||null)===gid&&p.id!==skipId);
+  const pins=state.pins.filter(p=>(p.groupId||null)===gid&&p.id!==skipId&&!isProfile(p));
   const box=h("div",{class:"group"});
   pins.forEach(p=>box.append(noteEl(p)));
   box.append(h("button",{class:"row accent",onclick:()=>{
@@ -673,7 +677,7 @@ function notesBlock(page,gid,area,skipId){
 }
 let notesFocus=null;
 function teilnehmerPin(g){
-  let p=state.pins.find(x=>x.groupId===g.id&&(x.title||"").trim().toLowerCase()==="teilnehmer");
+  let p=state.pins.find(x=>x.groupId===g.id&&!isProfile(x)&&(x.title||"").trim().toLowerCase()==="teilnehmer");
   if(!p){ p={id:"tn-"+g.id,area:g.area||"tennis",groupId:g.id,title:"Teilnehmer",body:"",updatedAt:Date.now()}; state.pins.push(p); save(); }
   return p;
 }
@@ -775,7 +779,7 @@ function homeView(){
     page.append(h("button",{class:"linkbtn",style:"margin-top:18px",onclick:()=>{showArchive=!showArchive;render();}},(showArchive?"Archiv ausblenden":"Archiv anzeigen")+" ("+arch.length+")"));
     if(showArchive){ const ag=h("div",{class:"group",style:"margin-top:6px"}); arch.forEach(g=>ag.append(stundeRow(g))); page.append(ag); }
   }
-  const legacy=state.pins.filter(p=>!p.groupId);
+  const legacy=state.pins.filter(p=>!p.groupId&&!isProfile(p));
   if(legacy.length){ page.append(h("div",{class:"h2"},"Allgemeine Notizen")); notesBlock(page,null,"tennis"); }
   root.__after=()=>{
     $$("textarea",root).forEach(autosize);
@@ -1176,6 +1180,41 @@ function homeMenu(){
   ]);
 }
 
+/* ---------- Steckbrief (eine Spielerin / ein Spieler) ---------- */
+const profileById=id=>state.pins.find(p=>p.id===id&&isProfile(p));
+const profilesOf=gid=>state.pins.filter(p=>isProfile(p)&&p.groupId===gid).sort((a,b)=>(a.title||"").localeCompare(b.title||"","de"));
+let profileFocus=false;
+function dropEmptyProfile(next){        // leer angelegt und wieder verlassen -> nicht stehen lassen
+  const m=/^\/p\/(.+)$/.exec(lastPath||""); if(!m||next===lastPath) return;
+  const pr=profileById(m[1]);
+  if(pr&&!(pr.title||"").trim()&&!(pr.focus||"").trim()&&!(pr.body||"").trim()){ state.tomb.pin[pr.id]=Date.now(); state.pins=state.pins.filter(x=>x!==pr); save(); }
+}
+function steckbriefView(pr){
+  const g=grp(pr.groupId), root=h("div");
+  root.append(topbar({back:{label:g?g.name:"Stunden",href:g?"/s/"+g.id:"/"},right:[moreBtn(()=>menuSheet(pr.title||"Steckbrief",[
+    {label:"Steckbrief löschen",danger:true,fn:()=>{
+      if(((pr.focus||"")+(pr.body||"")).trim()&&!confirm("Steckbrief „"+(pr.title||"ohne Namen")+"“ löschen?")) return;
+      state.tomb.pin[pr.id]=Date.now(); state.pins=state.pins.filter(x=>x!==pr); save(); sheetOnClose=null; closeSheet(); go(g?"/s/"+g.id:"/");
+    }}]))]}));
+  const page=h("main",{class:"page"}); root.append(page);
+  const up=()=>{ touch(pr); saveSoft(); };
+  const nm=h("input",{class:"name-in",value:pr.title||"",placeholder:"Name","aria-label":"Name",autocomplete:"off",autocapitalize:"words",enterkeyhint:"next"});
+  nm.addEventListener("input",()=>{ pr.title=nm.value; up(); });
+  page.append(nm);
+  page.append(h("p",{class:"hint",style:"margin:0 0 6px"},(g?g.name+" · ":"")+"zuletzt geändert "+new Date(pr.updatedAt||Date.now()).toLocaleDateString("de-DE",{day:"numeric",month:"short"})));
+  page.append(h("div",{class:"h2"},"Schwerpunkt"));
+  const fo=h("textarea",{class:"tn-in",rows:"1",placeholder:"Woran arbeitet sie oder er gerade?","aria-label":"Schwerpunkt"}); fo.value=pr.focus||"";
+  fo.addEventListener("input",()=>{ pr.focus=fo.value; autosize(fo); up(); });
+  page.append(h("div",{class:"group"},fo));
+  page.append(h("div",{class:"h2"},"Details"));
+  const bo=h("textarea",{class:"area pf-body",placeholder:"Vorhand, Rückhand, Volley, Aufschlag, Beinarbeit, Hinweise …","aria-label":"Details"}); bo.value=pr.body||"";
+  bo.addEventListener("input",()=>{ pr.body=bo.value; autosize(bo); up(); });
+  page.append(h("div",{class:"group"},bo));
+  nm.addEventListener("keydown",e=>{ if(e.key==="Enter"){ e.preventDefault(); fo.focus(); } });
+  root.__after=()=>{ $$("textarea",root).forEach(autosize); if(profileFocus&&!pr.title){ nm.focus(); } profileFocus=false; };
+  return root;
+}
+
 /* ---------- Stunde ---------- */
 function stundeView(g){
   const root=h("div");
@@ -1198,6 +1237,16 @@ function stundeView(g){
 
   const iso=nextPlanDate(g);
   page.append(h("button",{class:"btn primary",style:"margin-top:18px",onclick:()=>createEinheit(g)},h("span",{class:"ico",html:ico("plus",20,2.2)}),"Neue Einheit · "+fmtMid(iso)));
+
+  page.append(h("div",{class:"h2"},"Steckbriefe"));
+  const pb=h("div",{class:"group"}); page.append(pb);
+  profilesOf(g.id).forEach(pr=>pb.append(h("button",{class:"row",onclick:()=>go("/p/"+pr.id)},
+    h("span",{class:"grow"},h("div",{class:"name"},pr.title||"Ohne Namen"),pr.focus?h("div",{class:"sub"},pr.focus):null),
+    h("span",{class:"ico chev",html:ico("chev",20)}))));
+  pb.append(h("button",{class:"row accent",onclick:()=>{
+    const pr={id:uid(),kind:"profile",area:g.area||"tennis",groupId:g.id,title:"",focus:"",body:"",updatedAt:Date.now()};
+    state.pins.push(pr); save(); profileFocus=true; go("/p/"+pr.id);
+  }},h("span",{class:"ico",html:ico("plus",20)}),"Steckbrief anlegen"));
 
   page.append(h("div",{class:"h2"},"Notizen"));
   const nb=notesBlock(page,g.id,g.area,tn.id);
