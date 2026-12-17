@@ -900,8 +900,8 @@ function dayRows(from,to,skip){
   }
   return rows;
 }
-/* Abrechnung: höchstens „Grenze“ Stunden (Standard 25) und nie mehr als geleistet minus eigenes Training (montags).
-   Was darüber liegt, wird ausschließlich über Vertretungsstunden gestrichen (späteste zuerst). */
+/* Auszahlung: geleistet + Übertrag aus dem Vormonat − eigenes Training (montags), höchstens „Grenze“ Stunden (Standard 25).
+   Der Rest geht in den nächsten Monat. Alle geleisteten Stunden bleiben in der Liste, Abzüge stehen sichtbar am jeweiligen Tag. */
 const capH=()=>state.extra.cap!=null?state.extra.cap:25;
 const isVertretung=x=>{ const g=grp(x.groupId); return !!g&&/vertretung/i.test(g.name); };
 function mondayDates(ym){
@@ -911,18 +911,28 @@ function mondayDates(ym){
   const n=mondayCount(ym);
   return {dates:all.slice(0,n),extra:Math.max(0,n-all.length)};
 }
-function deductPlan(ym){
-  const mo=state.extra.monday, cap=capH(), {from,to}=periodOf(ym), ses=billable(from,to), ids=new Set();
+const CARRY_FROM="2026-12";                          // ab dieser Abrechnung wandert der Rest automatisch in den nächsten Monat
+function settlement(ym){                             // alles in Minuten
+  const {from,to}=periodOf(ym), ses=billable(from,to), prev=shiftMonth(ym,-1), cap=Math.round(capH()*60);
   const total=ses.reduce((a,x)=>a+sessTime(x).dur,0);
-  const own=(mondayActive(ym)&&mo.inBalance)?Math.round(mondayHours(ym)*60):0;
-  const target=Math.max(0,Math.min(cap*60,total-own));
-  const want=Math.max(0,total-target);
-  let left=want;
-  ses.filter(isVertretung).sort((a,b)=>billDate(b).localeCompare(billDate(a))||((sessTime(b).start??0)-(sessTime(a).start??0)))
-    .forEach(x=>{ const d=sessTime(x).dur; if(left>0&&d<=left+1){ ids.add(x.id); left-=d; } });
-  const vAll=ses.filter(isVertretung).reduce((a,x)=>a+sessTime(x).dur,0);
-  return {ids,want,min:want-left,own,total,target,cap,vAll};
+  const carryIn=prev>=CARRY_FROM?settlement(prev).carryOut:0;
+  const own=Math.min(total+carryIn,(mondayActive(ym)&&state.extra.monday.inBalance)?Math.round(mondayHours(ym)*60):0);
+  const pay=Math.min(cap,total+carryIn-own), carryOut=total+carryIn-own-pay;
+  /* Abzüge auf Tage verteilen: zuerst Vertretungen, dann je eine Stunde an den längsten Tagen */
+  const left={}, picks=[]; let need=Math.min(total,own+carryOut);
+  ses.forEach(x=>{ const d=billDate(x); left[d]=(left[d]||0)+sessTime(x).dur; });
+  const take=(iso,min)=>{ const m=Math.min(min,left[iso],need); if(m>0){ picks.push({iso,min:m}); left[iso]-=m; need-=m; } };
+  ses.filter(isVertretung).forEach(x=>take(billDate(x),sessTime(x).dur));
+  while(need>0){ Object.keys(left).filter(d=>left[d]>0).sort((a,b)=>left[b]-left[a]||a.localeCompare(b)).forEach(d=>take(d,60)); }
+  const train={}, carry={}; let t=own;
+  picks.sort((a,b)=>a.iso.localeCompare(b.iso)).forEach(q=>{
+    const a=Math.min(t,q.min); t-=a;
+    if(a) train[q.iso]=(train[q.iso]||0)+a;
+    if(q.min>a) carry[q.iso]=(carry[q.iso]||0)+q.min-a;
+  });
+  return {ym,prev,total,own,carryIn,carryOut,pay,cap,train,carry,trainOnCarry:t};
 }
+const monthName=ym=>periodName(ym).split(" ")[0];
 const periodName=ym=>new Date(ym+"-01T00:00:00").toLocaleDateString("de-DE",{month:"long",year:"numeric"});
 const dShort=iso=>iso.slice(8,10)+"."+iso.slice(5,7)+"."+iso.slice(2,4);
 function monatView(ym){
@@ -939,16 +949,11 @@ function monatView(ym){
   const total=rows.reduce((a,r)=>a+r.hours,0), ses=billable(from,to);
   page.append(h("div",{class:"stat"},h("span",{class:"stat-n"},fmtH(total)),h("span",{class:"stat-l"},total===1?"Stunde":"Stunden"),
     h("span",{class:"stat-s"},ses.length+(ses.length===1?" Einheit":" Einheiten")+" an "+worked.length+(worked.length===1?" Tag":" Tagen"))));
-  const plan=deductPlan(ym), billed=total-plan.min/60;
-  page.append(h("button",{class:"btn primary",style:"margin:16px 0 8px",onclick:()=>exportStundenliste(ym,"bill")},h("span",{class:"ico",html:ico("dl",20,2)}),"Abrechnung als PDF · "+fmtH(billed)+" Std."));
-  page.append(h("button",{class:"btn line",onclick:()=>exportStundenliste(ym,"check")},h("span",{class:"ico",html:ico("dl",20,2)}),"Kontrollliste als PDF · alle "+fmtH(total)+" Std."));
-  if(plan.want){
-    const over=Math.max(0,plan.total-plan.own-plan.target);
-    page.append(h("p",{class:plan.min<plan.want?"warn":"hint",style:"margin-top:10px"},
-      "Gestrichen: "+fmtH(plan.min/60)+" von "+fmtH(plan.vAll/60)+" Vertretungsstunden ("+
-      [plan.own?fmtH(plan.own/60)+" eigenes Training":null,over?fmtH(over/60)+" über der Grenze von "+fmtH(plan.cap)+" Std.":null].filter(Boolean).join(" + ")+")."+
-      (plan.min<plan.want?" Es reichen die Vertretungen nicht: "+fmtH((plan.want-plan.min)/60)+" Std. zu viel in der Abrechnung.":"")));
-  }
+  const st=settlement(ym);
+  page.append(h("button",{class:"btn primary",style:"margin:16px 0 8px",onclick:()=>exportKontrollliste(ym)},h("span",{class:"ico",html:ico("dl",20,2)}),"Kontrollliste als PDF · "+fmtH(st.pay/60)+" Std."));
+  if(st.own||st.carryIn||st.carryOut) page.append(h("p",{class:"hint",style:"margin-top:10px"},
+    fmtH(st.total/60)+" geleistet"+(st.carryIn?" + "+fmtH(st.carryIn/60)+" Übertrag aus "+monthName(st.prev):"")+(st.own?" − "+fmtH(st.own/60)+" eigenes Training":"")+
+    (st.carryOut?" − "+fmtH(st.carryOut/60)+" Übertrag in den "+monthName(shiftMonth(ym,1)):"")+" = "+fmtH(st.pay/60)+" Std. Auszahlung"));
   kontoBlock(page,ym,total);
   if(!worked.length){ page.append(h("p",{class:"hint",style:"margin-top:14px"},"In diesem Zeitraum gibt es noch keine Einheit.")); return root; }
   const miss=ses.filter(x=>sessTime(x).src==="fehlt");
@@ -1010,8 +1015,8 @@ function rateSheet(after){
   inp.addEventListener("keydown",e=>{ if(e.key==="Enter"){ e.preventDefault(); done(); } });
 }
 function capSheet(after){
-  openSheet(`<div class="sheet-title">Grenze Abrechnung</div>
-    <div class="sheet-note">Die Abrechnungs-PDF hat nie mehr Stunden. Was darüber liegt, wird über Vertretungsstunden gestrichen.</div>
+  openSheet(`<div class="sheet-title">Grenze Auszahlung</div>
+    <div class="sheet-note">Mehr wird pro Zeitraum nicht ausgezahlt. Was darüber liegt, steht als Übertrag in der Kontrollliste und zählt im nächsten Monat mit.</div>
     <span class="flabel">Höchstens Stunden pro Zeitraum</span><input id="capIn" class="field" inputmode="decimal" autocomplete="off" value="${esc(fmtH(capH()))}">
     <div class="sheet-grp"><button class="sheet-btn primary" id="capSave">Speichern</button></div>`,after);
   const inp=$("#capIn",sheetPanel);
@@ -1039,7 +1044,7 @@ function kontoBlock(page,ym,total){
     }
     const soll=periodSoll(ym);
     if(mondayActive(ym)&&mo.inBalance) g.append(h("div",{class:"row"},h("span",{class:"grow"},h("div",{class:"name"},"Gesamt")),h("span",{class:"kval b"},fmtH(soll)+" Std.")));
-    g.append(h("button",{class:"row",onclick:()=>capSheet(draw)},h("span",{class:"grow"},h("div",{class:"name"},"Grenze Abrechnung"),h("div",{class:"sub"},"Mehr wird nie abgerechnet")),h("span",{class:"kval"},"höchstens "+fmtH(capH())+" Std.")));
+    g.append(h("button",{class:"row",onclick:()=>capSheet(draw)},h("span",{class:"grow"},h("div",{class:"name"},"Grenze Auszahlung"),h("div",{class:"sub"},"Rest geht in den nächsten Monat")),h("span",{class:"kval"},"höchstens "+fmtH(capH())+" Std.")));
     const inp=h("input",{class:"kin",inputmode:"decimal",enterkeyhint:"done",placeholder:"0","aria-label":"Ausgezahlte Stunden",autocomplete:"off",
       value:ex.paid[ym]!=null?fmtH(ex.paid[ym]):""});
     inp.addEventListener("change",()=>{ const v=parseH(inp.value); if(v==null||inp.value.trim()==="") delete ex.paid[ym]; else ex.paid[ym]=Math.round(v*100)/100; touchX(); draw(); });
@@ -1060,7 +1065,7 @@ function kontoBlock(page,ym,total){
   }
   function mondaySheet(){
     openSheet(`<div class="sheet-title">Eigenes Training</div>
-      <div class="sheet-note">Zählt automatisch jeden Montag im Zeitraum (bis heute) und zieht die Stunden im Stundenkonto ab – ab der ${esc(periodName(mo.from||"2026-11").split(" ")[0])}-Abrechnung. Ausgefallene oder zusätzliche Termine mit − / + korrigieren. In der Abrechnungs-PDF werden dafür Vertretungsstunden gestrichen, die Kontrollliste zeigt alles.</div>
+      <div class="sheet-note">Zählt automatisch jeden Montag im Zeitraum (bis heute) und zieht die Stunden im Stundenkonto ab – ab der ${esc(periodName(mo.from||"2026-11").split(" ")[0])}-Abrechnung. Ausgefallene oder zusätzliche Termine mit − / + korrigieren. In der Kontrollliste stehen sie als Abzug in der Spalte „Training“.</div>
       <span class="flabel">Dauer pro Training</span><div class="chips" id="moDur">${[[60,"1 Std"],[90,"1,5 Std"],[120,"2 Std"],[150,"2,5 Std"],[180,"3 Std"]].map(([v,l])=>`<button class="chip${(mo.durMin||60)===v?" on":""}" data-v="${v}">${l}</button>`).join("")}</div>
       <label class="switchrow" style="margin-top:16px"><span>Im Stundenkonto abziehen</span><input type="checkbox" id="moBal" ${mo.inBalance?"checked":""}></label>
       <div class="group" style="margin-top:22px"><button class="row danger" id="moOff"><span class="grow"><div class="name">Nicht mehr mitzählen</div></span></button></div>`,()=>render());
@@ -1085,18 +1090,11 @@ function billingSheet(after){
     closeSheet(); if(after) after(); else toast("Gespeichert");
   });
 }
-function exportStundenliste(ym,kind){
-  if(!BILL.name()){ billingSheet(()=>exportStundenliste(ym,kind)); return; }
-  const check=kind==="check", {from,to}=periodOf(ym), plan=deductPlan(ym), rows=dayRows(from,to,check?null:plan.ids);
-  const name=(check?"Kontrollliste ":"Stundenliste ")+periodName(ym)+".pdf";
-  let opt=null;
-  if(check){
-    const struck={}; billable(from,to).filter(x=>plan.ids.has(x.id)).forEach(x=>{ const b=billDate(x); struck[b]=(struck[b]||0)+sessTime(x).dur/60; });
-    const md=mondayDates(ym);
-    opt={check:{mondays:md.dates,extraMon:md.extra,monH:(state.extra.monday.durMin||60)/60,showMon:!!(state.extra.monday.inBalance&&plan.own),
-      struck,total:plan.total/60,own:plan.own/60,billed:(plan.total-plan.min)/60,cap:plan.cap,struckH:plan.min/60,period:periodName(ym)}};
-  }
-  const blob=stundenlistePDF(rows,rows.reduce((a,r)=>a+r.hours,0),BILL.name(),BILL.iban(),opt);
+function exportKontrollliste(ym){
+  if(!BILL.name()){ billingSheet(()=>exportKontrollliste(ym)); return; }
+  const {from,to}=periodOf(ym), name="Kontrollliste "+periodName(ym)+".pdf", md=mondayDates(ym);
+  const blob=kontrolllistePDF(dayRows(from,to),settlement(ym),{name:BILL.name(),iban:BILL.iban(),period:periodName(ym),from,to,
+    prevName:monthName(shiftMonth(ym,-1)),nextName:monthName(shiftMonth(ym,1)),mondays:md.dates,extraMon:md.extra});
   const file=new File([blob],name,{type:"application/pdf"});
   if(matchMedia("(pointer:coarse)").matches&&navigator.canShare&&navigator.canShare({files:[file]})){
     navigator.share({files:[file],title:name}).catch(e=>{ if(e&&e.name!=="AbortError") downloadBlob(blob,name); });
@@ -1108,8 +1106,8 @@ const HELV=(()=>{ const r={}, b={};
   put(b,"A722B722C722D722E667F611G778H722I278J556K722L611M833N722O778P667Q778R722S667T611U722V667W944X667Y667Z611 278");
   for(const c of "0123456789"){ r[c]=556; b[c]=556; }
   return {r,b}; })();
-function stundenlistePDF(rows,total,name,iban,opt){
-  const ops=[], ck=opt&&opt.check;
+function kontrolllistePDF(rows,st,o){
+  const ops=[];
   const tw=(t,size,bold)=>[...t].reduce((a,c)=>a+((bold?HELV.b:HELV.r)[c]||556),0)*size/1000;
   const enc=t=>[...String(t)].map(c=>{ const k=c.charCodeAt(0); if(c==="–"||c==="—"||c==="−") return "-"; if(k>255) return "?"; return (c==="("||c===")"||c==="\\")?"\\"+c:c; }).join("");
   const txt=(t,x,y,size,bold)=>ops.push(`BT /${bold?"F2":"F1"} ${size} Tf ${x.toFixed(2)} ${y.toFixed(2)} Td (${enc(t)}) Tj ET`);
@@ -1118,80 +1116,45 @@ function stundenlistePDF(rows,total,name,iban,opt){
   const ln=(x0,y0,x1,y1,w)=>ops.push(`${w} w ${x0.toFixed(2)} ${y0.toFixed(2)} m ${x1.toFixed(2)} ${y1.toFixed(2)} l S`);
   const col=c=>ops.push(c==="red"?"0.78 0.16 0.16 rg":c==="blue"?"0.11 0.36 0.78 rg":c==="green"?"0.12 0.50 0.29 rg":c==="gray"?"0.45 g":"0 g");
   const box=(x,y,w,hh,c)=>{ col(c); ops.push(`${x.toFixed(2)} ${y.toFixed(2)} ${w.toFixed(2)} ${hh.toFixed(2)} re f`); col(); };
-  const X=ck?[80,155,225,295,365,425,495]:[80,155,225,295,365,425], XE=X[X.length-1], XS=480, RH=12.6, FS=9;
-  let y=842-80;                                     // Oberkante der Tabelle
-  /* Kontrollliste: Zeilen mit eigenem Training (rot) und Spalte „gestrichen“ (blau) */
-  let disp=rows.map(r=>({...r}));
-  if(ck){
-    disp=[];
-    rows.forEach(r=>{
-      const mon=ck.showMon&&ck.mondays.includes(r.iso), st=ck.struck[r.iso]||0;
-      if(mon&&!r.hours) disp.push({...r,own:true});
-      else { disp.push({...r,struck:st}); if(mon) disp.push({...r,own:true}); }
-    });
-    if(ck.showMon) for(let i=0;i<ck.extraMon;i++) disp.push({iso:null,wd:"",own:true});
-    txt("Kontrollliste "+ck.period,X[0],842-50,12,true);
-    col("gray"); txt("Alle geleisteten Stunden.",X[0],842-63,8);
-    let lx=X[0]+tw("Alle geleisteten Stunden.",8)+6;
-    if(ck.showMon){ col("red"); txt("Rot: eigenes Training (montags).",lx,842-63,8); lx+=tw("Rot: eigenes Training (montags).",8)+6; }
-    col("blue"); txt("Blau in Klammern: davon Vertretung, in der Abrechnung gestrichen.",lx,842-63,8); col();
-    y=842-74;
-  }
-  const top=y, n=disp.length+1;                      // Kopf + Zeilen
-  ctr("DATUM",X[0],X[1],y-RH+3.4,FS,true); ctr("TAG",X[1],X[2],y-RH+3.4,FS,true); ctr("ANFANG",X[2],X[3],y-RH+3.4,FS,true);
-  ctr("ENDE",X[3],X[4],y-RH+3.4,FS,true); ctr("STUNDEN",X[4],X[5],y-RH+3.4,FS,true);
-  if(ck){ col("blue"); ctr("DAVON GESTR.",X[5],X[6],y-RH+3.4,8,true); col(); }
+  /* Spalten gehen quer und längs auf: Geleistet − Training ± Übertrag = Stunden */
+  const X=[60,120,155,210,265,330,395,460,525], RH=12.6, FS=9, L=X[0], R=X[8], hrs=m=>fmtH(m/60);
+  const cell=(i,t,y,bold,c,size)=>{ if(t==="") return; if(c) col(c); ctr(t,X[i],X[i+1],y,size||FS,bold); if(c) col(); };
+  const sgn=m=>(m>0?"+":"-")+hrs(Math.abs(m));
+  txt("Kontrollliste "+o.period,L,842-50,12,true);
+  col("gray"); txt(dShort(o.from)+" bis "+dShort(o.to)+". Abzüge stehen am jeweiligen Tag.",L,842-63,8); col();
+  const disp=rows.map(r=>{ const w=Math.round(r.hours*60), t=st.train[r.iso]||0, c=st.carry[r.iso]||0;
+    return [dShort(r.iso),r.wd,r.start!=null?fmtT(r.start):(w?"":"0:00"),r.end!=null?fmtT(r.end):(w?"":"0:00"),hrs(w),t?sgn(-t):"",c?sgn(-c):"",hrs(w-t-c)]; });
+  if(st.carryIn) disp.unshift(["Übertrag","",o.prevName,"","",st.trainOnCarry?sgn(-st.trainOnCarry):"",sgn(st.carryIn),hrs(st.carryIn-st.trainOnCarry)]);
+  let y=842-74; const top=y, n=disp.length+1;
+  ["DATUM","TAG","ANFANG","ENDE","GELEISTET","TRAINING","ÜBERTRAG","STUNDEN"].forEach((t,i)=>cell(i,t,y-RH+3.4,true,i===5?"red":i===6?"blue":null,8));
   y-=RH;
-  let sum=0;
-  disp.forEach(r=>{
-    const by=y-RH+3.4;
-    if(r.own){
-      col("red");
-      ctr(r.iso?dShort(r.iso):"zusätzl.",X[0],X[1],by,FS); ctr(r.wd||"",X[1],X[2],by,FS); ctr("Eigenes",X[2],X[3],by,FS); ctr("Training",X[3],X[4],by,FS);
-      ctr("("+fmtH(ck.monH)+")",X[4],X[5],by,FS); col();
-    } else {
-      const t0=r.start!=null?fmtT(r.start):(r.hours?"":"0:00"), t1=r.end!=null?fmtT(r.end):(r.hours?"":"0:00");
-      ctr(dShort(r.iso),X[0],X[1],by,FS); ctr(r.wd,X[1],X[2],by,FS); ctr(t0,X[2],X[3],by,FS);
-      ctr(t1,X[3],X[4],by,FS); ctr(fmtH(r.hours),X[4],X[5],by,FS); sum+=r.hours;
-      if(ck&&r.struck){ col("blue"); ctr("("+fmtH(r.struck)+")",X[5],X[6],by,FS); col(); }
-    }
-    y-=RH;
-  });
-  const bot=y;
-  for(let i=0;i<=n;i++){ const yy=top-i*RH; ln(X[0],yy,XE,yy,i===0||i===n?1:.5); }
-  X.forEach((x,i)=>ln(x,top,x,bot,i===0||i===X.length-1?1:.5));
-  /* Fußzeile: Name | Summe | Stunden */
-  const fy=bot-RH, shown=ck?sum:total;
-  ctr(name,X[0],X[3],fy+3.4,FS); ctr("Summe",X[3],X[4],fy+3.4,FS); ctr(fmtH(shown),X[4],X[5],fy+3.2,10.5,!!ck);
-  ln(X[0],bot,X[0],fy,.5); ln(X[3],bot,X[3],fy,.5); ln(X[4],bot,X[4],fy,1); ln(X[5],bot,X[5],fy,1);
-  ln(X[3],fy,X[5],fy,.5); ln(X[4],fy,X[5],fy,1);
-  if(!ck){ txt("Stunden",X[5]+4,fy+3.4,FS); ln(XS,bot,XS,fy,1); ln(X[5],bot,XS,bot,.5); ln(X[5],fy,XS,fy,1); }
-  /* IBAN-Zeile */
-  const iy=fy-RH;
-  if(iban) txt("IBAN: "+iban,X[0]+2,iy+3.4,FS);
-  ln(X[0],fy,X[0],iy,.5); ln(X[0],iy,X[3],iy,.5); ln(X[3],fy,X[3],iy,.5);
-  /* Kontrollliste: Aufschlüsselung und Balken */
-  if(ck){
-    const R=X[5]; let yy=iy-30;
-    const line=(label,val,c,bold)=>{ col(c); txt(label,X[0],yy,FS+.5,bold); rtx(val,R,yy,FS+.5,bold); col(); yy-=15; };
-    const overCap=Math.max(0,(ck.total-ck.own)-ck.billed);
-    line("Summe Stunden (Liste)",fmtH(ck.total));
-    if(ck.showMon) line("Eigenes Training (montags)","-"+fmtH(ck.own),"red");
-    line("Zwischensumme",fmtH(ck.total-ck.own),null,true);
-    if(overCap>0.001) line("Über der Grenze von "+fmtH(ck.cap)+" Std.","-"+fmtH(overCap),"gray");
-    ln(X[0],yy+10,R,yy+10,.8);
-    line("Abgerechnet",fmtH(ck.billed)+" Std.","green",true);
-    if(ck.struckH){ col("blue"); txt("Umsetzung in der Abrechnung: "+fmtH(ck.struckH)+" Vertretungsstunden weggelassen (in der Liste blau in Klammern, schon in der Summe enthalten).",X[0],yy,8); col(); yy-=20; }
-    /* Balken: geleistete Stunden = abgerechnet + eigenes Training + über der Grenze */
-    const W=R-X[0], unit=ck.total?W/ck.total:0, BH=14, by=yy-BH+4;
-    const segs=[[ck.billed,"green","Abgerechnet"],[ck.showMon?ck.own:0,"red","Eigenes Training"],[overCap,"gray","Über der Grenze"]].filter(sg=>sg[0]>0.001);
-    let bx=X[0];
-    segs.forEach(([v,c])=>{ box(bx,by,v*unit,BH,c); bx+=v*unit; });
-    segs.forEach(([v],i)=>{ if(i) { const xx=X[0]+segs.slice(0,i).reduce((a,sg)=>a+sg[0],0)*unit; ops.push("1 1 1 RG"); ln(xx,by,xx,by+BH,1.2); ops.push("0 0 0 RG"); } });
-    let lx=X[0]; const ly=by-12;
-    segs.forEach(([v,c,l])=>{ box(lx,ly-1,7,7,c); const t=l+" "+fmtH(v); txt(t,lx+10,ly,8); lx+=10+tw(t,8)+14; });
-    rtx("= "+fmtH(ck.total)+" geleistet",R,ly,8);
-  }
+  disp.forEach(r=>{ r.forEach((t,i)=>cell(i,t,y-RH+3.4,false,i===5?"red":i===6?"blue":null)); y-=RH; });
+  const bot=y, fy=bot-RH, iy=fy-RH;
+  for(let i=0;i<=n;i++) ln(L,top-i*RH,R,top-i*RH,i===0||i===n?1:.5);
+  X.forEach((x,i)=>ln(x,top,x,bot,i===0||i===8?1:.5));
+  /* Summenzeile */
+  ctr(o.name,X[0],X[3],fy+3.4,FS); cell(3,"Summe",fy+3.4);
+  cell(4,hrs(st.total),fy+3.4,true); if(st.own) cell(5,sgn(-st.own),fy+3.4,true,"red");
+  const net=st.carryIn-st.carryOut; if(net) cell(6,sgn(net),fy+3.4,true,"blue");
+  cell(7,hrs(st.pay),fy+3.2,true,null,10.5);
+  [0,3,4,5,6,7,8].forEach(i=>ln(X[i],bot,X[i],fy,i>=7?1:.5)); ln(X[3],fy,X[7],fy,.5); ln(X[7],fy,R,fy,1);
+  if(o.iban) txt("IBAN: "+o.iban,L+2,iy+3.4,FS);
+  ln(L,fy,L,iy,.5); ln(L,iy,X[3],iy,.5); ln(X[3],fy,X[3],iy,.5);
+  /* Rechnung darunter */
+  let yy=iy-28;
+  const line=(label,val,c,bold)=>{ col(c); txt(label,L,yy,FS+.5,bold); rtx(val,R,yy,FS+.5,bold); col(); yy-=15; };
+  const mons=o.mondays.map(d=>d.slice(8,10)+"."+d.slice(5,7)+".").join(", ")+(o.extraMon?" + "+o.extraMon+" weitere":"");
+  line("Geleistete Stunden",hrs(st.total));
+  if(st.carryIn) line("Übertrag aus "+o.prevName,sgn(st.carryIn),"blue");
+  if(st.own) line("Verrechnet mit eigenem Training"+(mons?" ("+mons+")":""),sgn(-st.own),"red");
+  if(st.carryOut) line("Übertrag in den "+o.nextName,sgn(-st.carryOut),"blue");
+  ln(L,yy+10,R,yy+10,.8);
+  line("Auszahlung",hrs(st.pay),"green",true);
+  /* Balken: ausgezahlt + eigenes Training + Übertrag = verfügbare Stunden */
+  const all=st.total+st.carryIn, unit=all?(R-L)/all:0, BH=14, by=yy-BH-2, ly=by-13;
+  const segs=[[st.pay,"green","Auszahlung"],[st.own,"red","Eigenes Training"],[st.carryOut,"blue","Übertrag"]].filter(q=>q[0]>0);
+  let bx=L, lx=L;
+  segs.forEach(([v,c,l],i)=>{ box(bx,by,v*unit-(i<segs.length-1?1.2:0),BH,c); bx+=v*unit; box(lx,ly-1,7,7,c); const t=l+" "+hrs(v); txt(t,lx+10,ly,8); lx+=tw(t,8)+24; });
   const content=ops.join("\n");
   const objs=["<< /Type /Catalog /Pages 2 0 R >>","<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>",
