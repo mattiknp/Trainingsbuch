@@ -911,27 +911,42 @@ function mondayDates(ym){
   const n=mondayCount(ym);
   return {dates:all.slice(0,n),extra:Math.max(0,n-all.length)};
 }
-const CARRY_FROM="2026-12";                          // ab dieser Abrechnung wandert der Rest automatisch in den nächsten Monat
-function settlement(ym){                             // alles in Minuten
-  const {from,to}=periodOf(ym), ses=billable(from,to), prev=shiftMonth(ym,-1), cap=Math.round(capH()*60);
-  const total=ses.reduce((a,x)=>a+sessTime(x).dur,0);
-  const carryIn=prev>=CARRY_FROM?settlement(prev).carryOut:0;
-  const own=Math.min(total+carryIn,(mondayActive(ym)&&state.extra.monday.inBalance)?Math.round(mondayHours(ym)*60):0);
-  const pay=Math.min(cap,total+carryIn-own), carryOut=total+carryIn-own-pay;
-  /* Abzüge auf Tage verteilen: zuerst Vertretungen, dann je eine Stunde an den längsten Tagen */
-  const left={}, picks=[]; let need=Math.min(total,own+carryOut);
-  ses.forEach(x=>{ const d=billDate(x); left[d]=(left[d]||0)+sessTime(x).dur; });
-  const take=(iso,min)=>{ const m=Math.min(min,left[iso],need); if(m>0){ picks.push({iso,min:m}); left[iso]-=m; need-=m; } };
-  ses.filter(isVertretung).forEach(x=>take(billDate(x),sessTime(x).dur));
-  while(need>0){ Object.keys(left).filter(d=>left[d]>0).sort((a,b)=>left[b]-left[a]||a.localeCompare(b)).forEach(d=>take(d,60)); }
-  const train={}, carry={}; let t=own;
-  picks.sort((a,b)=>a.iso.localeCompare(b.iso)).forEach(q=>{
-    const a=Math.min(t,q.min); t-=a;
-    if(a) train[q.iso]=(train[q.iso]||0)+a;
-    if(q.min>a) carry[q.iso]=(carry[q.iso]||0)+q.min-a;
-  });
-  return {ym,prev,total,own,carryIn,carryOut,pay,cap,train,carry,trainOnCarry:t};
+/* Übertrag: alles, was seit der ersten eingetragenen Auszahlung noch offen ist (wie im Stundenkonto).
+   Ausgezahlt zählt, wie eingetragen; ohne Eintrag wird bis zur Grenze gerechnet. Alles in Minuten. */
+function balance(ym){
+  const {from,to}=periodOf(ym), keys=Object.keys(state.extra.paid).sort(), prev=shiftMonth(ym,-1);
+  const before=keys.length&&prev>=keys[0]?balance(prev):null;
+  const total=billable(from,to).reduce((a,x)=>a+sessTime(x).dur,0), carryIn=before?before.carryOut:0;
+  const own=(mondayActive(ym)&&state.extra.monday.inBalance)?Math.round(mondayHours(ym)*60):0;
+  const avail=carryIn+total-own, paid=state.extra.paid[ym];
+  const pay=paid!=null?Math.round(paid*60):Math.max(0,Math.min(Math.round(capH()*60),avail));
+  const parts=before?[...before.parts,{ym:prev,min:before.total-before.own-before.pay}].filter(q=>q.min):[];
+  return {ym,prev,total,own,carryIn,avail,pay,carryOut:avail-pay,parts};
 }
+function settlement(ym){
+  const b=balance(ym), {from,to}=periodOf(ym), ses=billable(from,to);
+  const net=b.carryIn-b.carryOut;                    // >0: aus dem Übertrag ausgezahlt, <0: bleibt für später stehen
+  /* Abzüge auf Tage verteilen: zuerst Vertretungen, dann möglichst ganze Tage */
+  const fromCarry=Math.min(b.own,Math.max(0,net));   // Training zuerst vom Übertrag abziehen, dann bleiben die Tage ganz
+  const left={}, picks={}; let need=Math.min(b.total,b.own-fromCarry+Math.max(0,-net));
+  ses.forEach(x=>{ const d=billDate(x); left[d]=(left[d]||0)+sessTime(x).dur; });
+  const take=(iso,min)=>{ const m=Math.min(min,left[iso],need); if(m>0){ picks[iso]=(picks[iso]||0)+m; left[iso]-=m; need-=m; } };
+  ses.filter(isVertretung).forEach(x=>take(billDate(x),sessTime(x).dur));
+  if(need>0){
+    let best=new Map([[0,{days:[],cost:0}]]);        // Summe -> günstigste Auswahl ganzer Tage; angebrochene Tage zuerst fertig machen
+    Object.keys(left).filter(d=>left[d]>0).sort().forEach(d=>{
+      const nx=new Map(best);
+      best.forEach((v,k)=>{ const k2=k+left[d], c=v.cost+(picks[d]?1:10); if(k2<=need&&(!nx.has(k2)||nx.get(k2).cost>c)) nx.set(k2,{days:[...v.days,d],cost:c}); });
+      best=nx;
+    });
+    best.get(Math.max(...best.keys())).days.forEach(d=>take(d,left[d]));
+    while(need>0){ const d=Object.keys(left).filter(q=>left[q]>0).sort((a,c)=>(picks[c]?1:0)-(picks[a]?1:0)||left[c]-left[a]||a.localeCompare(c))[0]; take(d,left[d]); }   // Rest, der in keinen ganzen Tag passt
+  }
+  const train={}, carry={}; let t=b.own-fromCarry;
+  Object.keys(picks).sort().forEach(iso=>{ const a=Math.min(t,picks[iso]); t-=a; if(a) train[iso]=a; if(picks[iso]>a) carry[iso]=picks[iso]-a; });
+  return {...b,net,train,carry,trainOnCarry:fromCarry+t};
+}
+const carryParts=st=>st.parts.map(q=>monthName(q.ym)+" "+(q.min>0?"+":"−")+fmtH(Math.abs(q.min)/60)).join(", ");
 const monthName=ym=>periodName(ym).split(" ")[0];
 const periodName=ym=>new Date(ym+"-01T00:00:00").toLocaleDateString("de-DE",{month:"long",year:"numeric"});
 const dShort=iso=>iso.slice(8,10)+"."+iso.slice(5,7)+"."+iso.slice(2,4);
@@ -952,8 +967,9 @@ function monatView(ym){
   const st=settlement(ym);
   page.append(h("button",{class:"btn primary",style:"margin:16px 0 8px",onclick:()=>exportKontrollliste(ym)},h("span",{class:"ico",html:ico("dl",20,2)}),"Kontrollliste als PDF · "+fmtH(st.pay/60)+" Std."));
   if(st.own||st.carryIn||st.carryOut) page.append(h("p",{class:"hint",style:"margin-top:10px"},
-    fmtH(st.total/60)+" geleistet"+(st.carryIn?" + "+fmtH(st.carryIn/60)+" Übertrag aus "+monthName(st.prev):"")+(st.own?" − "+fmtH(st.own/60)+" eigenes Training":"")+
-    (st.carryOut?" − "+fmtH(st.carryOut/60)+" Übertrag in den "+monthName(shiftMonth(ym,1)):"")+" = "+fmtH(st.pay/60)+" Std. Auszahlung"));
+    fmtH(st.total/60)+" geleistet"+(st.own?" − "+fmtH(st.own/60)+" eigenes Training":"")+
+    (st.carryIn?(st.carryIn>0?" + ":" − ")+fmtH(Math.abs(st.carryIn)/60)+" Übertrag ("+carryParts(st)+")":"")+" = "+fmtH(st.avail/60)+" Std. Guthaben. Auszahlung "+fmtH(st.pay/60)+", "+
+    (st.carryOut<0?"zu viel ausgezahlt ":"Übertrag in den "+monthName(shiftMonth(ym,1))+" ")+fmtH(Math.abs(st.carryOut)/60)+"."));
   kontoBlock(page,ym,total);
   if(!worked.length){ page.append(h("p",{class:"hint",style:"margin-top:14px"},"In diesem Zeitraum gibt es noch keine Einheit.")); return root; }
   const miss=ses.filter(x=>sessTime(x).src==="fehlt");
@@ -1094,7 +1110,7 @@ function exportKontrollliste(ym){
   if(!BILL.name()){ billingSheet(()=>exportKontrollliste(ym)); return; }
   const {from,to}=periodOf(ym), name="Kontrollliste "+periodName(ym)+".pdf", md=mondayDates(ym);
   const blob=kontrolllistePDF(dayRows(from,to),settlement(ym),{name:BILL.name(),iban:BILL.iban(),period:periodName(ym),from,to,
-    prevName:monthName(shiftMonth(ym,-1)),nextName:monthName(shiftMonth(ym,1)),mondays:md.dates,extraMon:md.extra});
+    prevName:monthName(shiftMonth(ym,-1)),nextName:monthName(shiftMonth(ym,1)),mondays:md.dates,extraMon:md.extra,parts:carryParts(settlement(ym))});
   const file=new File([blob],name,{type:"application/pdf"});
   if(matchMedia("(pointer:coarse)").matches&&navigator.canShare&&navigator.canShare({files:[file]})){
     navigator.share({files:[file],title:name}).catch(e=>{ if(e&&e.name!=="AbortError") downloadBlob(blob,name); });
@@ -1124,7 +1140,7 @@ function kontrolllistePDF(rows,st,o){
   col("gray"); txt(dShort(o.from)+" bis "+dShort(o.to)+". Abzüge stehen am jeweiligen Tag.",L,842-63,8); col();
   const disp=rows.map(r=>{ const w=Math.round(r.hours*60), t=st.train[r.iso]||0, c=st.carry[r.iso]||0;
     return [dShort(r.iso),r.wd,r.start!=null?fmtT(r.start):(w?"":"0:00"),r.end!=null?fmtT(r.end):(w?"":"0:00"),hrs(w),t?sgn(-t):"",c?sgn(-c):"",hrs(w-t-c)]; });
-  if(st.carryIn) disp.unshift(["Übertrag","",o.prevName,"","",st.trainOnCarry?sgn(-st.trainOnCarry):"",sgn(st.carryIn),hrs(st.carryIn-st.trainOnCarry)]);
+  if(st.net>0||st.trainOnCarry) disp.unshift(["Übertrag","","","","",st.trainOnCarry?sgn(-st.trainOnCarry):"",st.net>0?sgn(st.net):"",hrs(Math.max(0,st.net)-st.trainOnCarry)]);
   let y=842-74; const top=y, n=disp.length+1;
   ["DATUM","TAG","ANFANG","ENDE","GELEISTET","TRAINING","ÜBERTRAG","STUNDEN"].forEach((t,i)=>cell(i,t,y-RH+3.4,true,i===5?"red":i===6?"blue":null,8));
   y-=RH;
@@ -1135,7 +1151,7 @@ function kontrolllistePDF(rows,st,o){
   /* Summenzeile */
   ctr(o.name,X[0],X[3],fy+3.4,FS); cell(3,"Summe",fy+3.4);
   cell(4,hrs(st.total),fy+3.4,true); if(st.own) cell(5,sgn(-st.own),fy+3.4,true,"red");
-  const net=st.carryIn-st.carryOut; if(net) cell(6,sgn(net),fy+3.4,true,"blue");
+  if(st.net) cell(6,sgn(st.net),fy+3.4,true,"blue");
   cell(7,hrs(st.pay),fy+3.2,true,null,10.5);
   [0,3,4,5,6,7,8].forEach(i=>ln(X[i],bot,X[i],fy,i>=7?1:.5)); ln(X[3],fy,X[7],fy,.5); ln(X[7],fy,R,fy,1);
   if(o.iban) txt("IBAN: "+o.iban,L+2,iy+3.4,FS);
@@ -1145,14 +1161,15 @@ function kontrolllistePDF(rows,st,o){
   const line=(label,val,c,bold)=>{ col(c); txt(label,L,yy,FS+.5,bold); rtx(val,R,yy,FS+.5,bold); col(); yy-=15; };
   const mons=o.mondays.map(d=>d.slice(8,10)+"."+d.slice(5,7)+".").join(", ")+(o.extraMon?" + "+o.extraMon+" weitere":"");
   line("Geleistete Stunden",hrs(st.total));
-  if(st.carryIn) line("Übertrag aus "+o.prevName,sgn(st.carryIn),"blue");
   if(st.own) line("Verrechnet mit eigenem Training"+(mons?" ("+mons+")":""),sgn(-st.own),"red");
-  if(st.carryOut) line("Übertrag in den "+o.nextName,sgn(-st.carryOut),"blue");
+  if(st.carryIn) line("Übertrag aus den Vormonaten ("+o.parts+")",sgn(st.carryIn),"blue");
   ln(L,yy+10,R,yy+10,.8);
-  line("Auszahlung",hrs(st.pay),"green",true);
+  if(st.carryOut) line("Guthaben",hrs(st.avail),null,true);
+  line("Auszahlung "+o.period,hrs(st.pay),"green",true);
+  if(st.carryOut) line(st.carryOut<0?"Zu viel ausgezahlt":"Bleibt als Übertrag für "+o.nextName,hrs(Math.abs(st.carryOut)),"blue",true);
   /* Balken: ausgezahlt + eigenes Training + Übertrag = verfügbare Stunden */
-  const all=st.total+st.carryIn, unit=all?(R-L)/all:0, BH=14, by=yy-BH-2, ly=by-13;
-  const segs=[[st.pay,"green","Auszahlung"],[st.own,"red","Eigenes Training"],[st.carryOut,"blue","Übertrag"]].filter(q=>q[0]>0);
+  const BH=14, by=yy-BH-2, ly=by-13;
+  const segs=[[st.pay,"green","Auszahlung"],[st.own,"red","Eigenes Training"],[st.carryOut,"blue","Übertrag"]].filter(q=>q[0]>0), all=segs.reduce((a,q)=>a+q[0],0), unit=all?(R-L)/all:0;
   let bx=L, lx=L;
   segs.forEach(([v,c,l],i)=>{ box(bx,by,v*unit-(i<segs.length-1?1.2:0),BH,c); bx+=v*unit; box(lx,ly-1,7,7,c); const t=l+" "+hrs(v); txt(t,lx+10,ly,8); lx+=tw(t,8)+24; });
   const content=ops.join("\n");
